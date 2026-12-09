@@ -1,0 +1,107 @@
+CREATE TABLE users (
+    id SERIAL PRIMARY KEY,
+    name VARCHAR(50) UNIQUE NOT NULL,
+    password_hash VARCHAR(255) NOT NULL,
+    balance NUMERIC(12,2) DEFAULT 15000.00 CHECK (balance >= 0),
+    is_blocked BOOLEAN DEFAULT FALSE,
+    created_at TIMESTAMP DEFAULT now()
+);
+
+CREATE TABLE complaints (
+    id SERIAL PRIMARY KEY,
+    user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+    message TEXT NOT NULL,
+    status VARCHAR(20) DEFAULT 'Новое',
+    created_at TIMESTAMP DEFAULT now()
+);
+
+CREATE TABLE calendar_events (
+    id SERIAL PRIMARY KEY,
+    user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+    event_date DATE NOT NULL,
+    event_type VARCHAR(20) NOT NULL CHECK (event_type IN ('выплата', 'праздник')),
+    event_description VARCHAR(100) NOT NULL
+);
+
+CREATE TABLE login_attempts (
+    id SERIAL PRIMARY KEY,
+    user_name VARCHAR(50) NOT NULL,
+    success BOOLEAN NOT NULL,
+    attempt_time TIMESTAMP DEFAULT now(),
+    ip_address VARCHAR(45)
+);
+
+CREATE TABLE audit_log (
+    id SERIAL PRIMARY KEY,
+    user_name VARCHAR(50) NOT NULL,
+    action VARCHAR(50) NOT NULL,
+    table_name VARCHAR(50) NOT NULL,
+    event_time TIMESTAMP DEFAULT now()
+);
+
+CREATE OR REPLACE PROCEDURE register_user(p_name VARCHAR, p_password VARCHAR)
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    INSERT INTO users (name, password_hash, balance)
+    VALUES (p_name, md5(p_password), 15000.00);
+END;
+$$;
+
+CREATE OR REPLACE PROCEDURE save_complaint(p_user_id INTEGER, p_message TEXT)
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    INSERT INTO complaints (user_id, message, status)
+    VALUES (p_user_id, p_message, 'Новое');
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION log_balance_change()
+RETURNS TRIGGER AS $$
+BEGIN
+    INSERT INTO audit_log (user_name, action, table_name)
+    VALUES (NEW.name, 'UPDATE_BALANCE', 'users');
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER trg_balance_change
+AFTER UPDATE OF balance ON users
+FOR EACH ROW
+EXECUTE FUNCTION log_balance_change();
+
+CREATE OR REPLACE FUNCTION check_login_attempts()
+RETURNS TRIGGER AS $$
+BEGIN
+    IF NEW.success = FALSE THEN
+        IF (SELECT COUNT(*) FROM login_attempts
+            WHERE user_name = NEW.user_name
+              AND success = FALSE
+              AND attempt_time > now() - INTERVAL '10 minutes') >= 5 THEN
+            UPDATE users SET is_blocked = TRUE WHERE name = NEW.user_name;
+        END IF;
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER trg_check_login_attempts
+AFTER INSERT ON login_attempts
+FOR EACH ROW
+EXECUTE FUNCTION check_login_attempts();
+
+CREATE ROLE pension_admin NOLOGIN;
+CREATE ROLE pension_operator NOLOGIN;
+CREATE ROLE pension_user NOLOGIN;
+
+GRANT pension_user TO pension_operator;
+GRANT pension_operator TO pension_admin;
+
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO pension_admin;
+GRANT SELECT, UPDATE ON complaints TO pension_operator;
+GRANT SELECT ON users, calendar_events TO pension_user;
+GRANT EXECUTE ON PROCEDURE register_user(VARCHAR, VARCHAR) TO pension_user;
+GRANT EXECUTE ON PROCEDURE save_complaint(INTEGER, TEXT) TO pension_user;
+
+REVOKE UPDATE (balance) ON users FROM pension_operator;
